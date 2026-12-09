@@ -74,16 +74,23 @@ public class MessageController {
             @RequestParam(required = false) Integer partition,
             @RequestParam(defaultValue = "NEWEST") String seekType,
             @RequestParam(required = false) Long offset,
+            @RequestParam(required = false) Long endOffset,
             @RequestParam(required = false) Long timestamp,
+            @RequestParam(required = false) Long endTimestamp,
+            @RequestParam(required = false) Long index,
             @RequestParam(defaultValue = "100") Integer limit,
             @RequestParam(defaultValue = "AUTO") String keyDeserializer,
             @RequestParam(defaultValue = "AUTO") String valueDeserializer,
             @RequestParam(required = false) String customSchema,
             @RequestParam(required = false) String searchKeyword) throws Exception {
 
-        int maxLimit = Math.min(500, limit); // cap at 500
+        if (timestamp != null && endTimestamp != null && endTimestamp < timestamp) {
+            throw new IllegalArgumentException("结束时间不能早于开始时间");
+        }
+
+        int maxLimit = Math.max(1, Math.min(2000, limit)); // cap at 2000
         List<MessageDto> messages = new ArrayList<>();
-        
+
         AppConfig.ClusterSettings cluster = appConfig.getCluster(clusterId)
                 .orElseThrow(() -> new IllegalArgumentException("Cluster not found: " + clusterId));
         String registryUrl = cluster.schemaRegistry();
@@ -91,8 +98,14 @@ public class MessageController {
         boolean hasKeyword = searchKeyword != null && !searchKeyword.trim().isEmpty();
         String keywordLower = hasKeyword ? searchKeyword.trim().toLowerCase() : null;
         int scannedCount = 0;
-        int maxScanCount = 30000; // safety ceiling
-        long maxScanTimeMs = 6000; // safety timeout of 6 seconds
+        int maxScanCount = Math.max(30000, maxLimit * 20); // safety ceiling
+        long pollTimeoutBudgetMs = hasKeyword
+                ? (maxLimit > 500 ? 8000L : 6000L)
+                : (maxLimit > 500 ? 6000L : 2500L);
+
+        if ("OFFSET".equalsIgnoreCase(seekType) && offset != null && endOffset != null && endOffset <= offset) {
+            return Collections.emptyList();
+        }
 
         try (KafkaConsumer<byte[], byte[]> consumer = clientManager.createConsumer(clusterId, null)) {
             // 1. Resolve partitions to query
@@ -116,24 +129,34 @@ public class MessageController {
             Map<TopicPartition, Long> beginningOffsets = consumer.beginningOffsets(partitionsToAssign);
             Map<TopicPartition, Long> endOffsets = consumer.endOffsets(partitionsToAssign);
 
-            // 3. Perform seek logic
-            switch (seekType.toUpperCase()) {
+            int numPartitions = partitionsToAssign.size();
+            int perPartitionQuota = hasKeyword
+                    ? maxLimit
+                    : Math.max(1, (int) Math.ceil((double) maxLimit / numPartitions));
+
+            // 3. Perform seek logic and record initial positions
+            Map<TopicPartition, Long> seekPositions = new HashMap<>();
+            String normalizedSeek = seekType.toUpperCase(Locale.ROOT);
+            switch (normalizedSeek) {
                 case "OLDEST":
                     for (TopicPartition tp : partitionsToAssign) {
-                        consumer.seek(tp, beginningOffsets.get(tp));
+                        long target = beginningOffsets.get(tp);
+                        consumer.seek(tp, target);
+                        seekPositions.put(tp, target);
                     }
                     break;
 
-                case "NEWEST":
-                    // Consume the last N messages from each partition
+                case "NEWEST": {
+                    int backCount = hasKeyword ? maxLimit : perPartitionQuota;
                     for (TopicPartition tp : partitionsToAssign) {
                         long begin = beginningOffsets.get(tp);
                         long end = endOffsets.get(tp);
-                        // Distribute limit across active partitions, or fetch last N on each
-                        long target = Math.max(begin, end - maxLimit);
+                        long target = Math.max(begin, end - backCount);
                         consumer.seek(tp, target);
+                        seekPositions.put(tp, target);
                     }
                     break;
+                }
 
                 case "OFFSET":
                     if (offset == null) {
@@ -142,28 +165,74 @@ public class MessageController {
                     for (TopicPartition tp : partitionsToAssign) {
                         long begin = beginningOffsets.get(tp);
                         long end = endOffsets.get(tp);
-                        // clamp offset within bounds to avoid OutOfRange Exception
                         long target = Math.max(begin, Math.min(end, offset));
                         consumer.seek(tp, target);
+                        seekPositions.put(tp, target);
                     }
                     break;
 
+                case "NTH_FROM_START":
+                case "NTH_FROM_END": {
+                    long nth = (index != null && index > 0) ? index : 1L;
+                    boolean fromEnd = "NTH_FROM_END".equals(normalizedSeek);
+                    if (numPartitions == 1) {
+                        TopicPartition tp = partitionsToAssign.get(0);
+                        long begin = beginningOffsets.get(tp);
+                        long end = endOffsets.get(tp);
+                        long span = Math.max(0L, end - begin);
+                        long target = fromEnd
+                                ? (nth > span ? begin : end - nth)
+                                : ((nth - 1L) > span ? end : begin + (nth - 1L));
+                        target = Math.max(begin, Math.min(end, target));
+                        consumer.seek(tp, target);
+                        seekPositions.put(tp, target);
+                    } else {
+                        long totalCount = 0L;
+                        for (TopicPartition tp : partitionsToAssign) {
+                            totalCount += Math.max(0L, endOffsets.get(tp) - beginningOffsets.get(tp));
+                        }
+                        for (TopicPartition tp : partitionsToAssign) {
+                            long begin = beginningOffsets.get(tp);
+                            long end = endOffsets.get(tp);
+                            long pCount = Math.max(0L, end - begin);
+                            long target;
+                            if (fromEnd) {
+                                long share = totalCount > 0 ? Math.round((double) nth * pCount / totalCount) : 0L;
+                                target = Math.max(begin, Math.min(end, end - Math.max(1L, share)));
+                            } else {
+                                long share = totalCount > 0 ? Math.round((double) (nth - 1L) * pCount / totalCount) : 0L;
+                                target = Math.max(begin, Math.min(end, begin + share));
+                            }
+                            consumer.seek(tp, target);
+                            seekPositions.put(tp, target);
+                        }
+                    }
+                    break;
+                }
+
                 case "TIMESTAMP":
-                    if (timestamp == null) {
-                        throw new IllegalArgumentException("Timestamp parameter is required for TIMESTAMP seekType");
+                    if (timestamp == null && endTimestamp == null) {
+                        throw new IllegalArgumentException("Timestamp or endTimestamp parameter is required for TIMESTAMP seekType");
                     }
-                    Map<TopicPartition, Long> timestampsToSearch = new HashMap<>();
-                    for (TopicPartition tp : partitionsToAssign) {
-                        timestampsToSearch.put(tp, timestamp);
-                    }
-                    var offsetsForTimes = consumer.offsetsForTimes(timestampsToSearch);
-                    for (TopicPartition tp : partitionsToAssign) {
-                        var offsetAndTimestamp = offsetsForTimes.get(tp);
-                        if (offsetAndTimestamp != null) {
-                            consumer.seek(tp, offsetAndTimestamp.offset());
-                        } else {
-                            // If timestamp is past latest, seek to end
-                            consumer.seek(tp, endOffsets.get(tp));
+                    if (timestamp != null) {
+                        Map<TopicPartition, Long> timestampsToSearch = new HashMap<>();
+                        for (TopicPartition tp : partitionsToAssign) {
+                            timestampsToSearch.put(tp, timestamp);
+                        }
+                        var offsetsForTimes = consumer.offsetsForTimes(timestampsToSearch);
+                        for (TopicPartition tp : partitionsToAssign) {
+                            var offsetAndTimestamp = offsetsForTimes.get(tp);
+                            long target = offsetAndTimestamp != null
+                                    ? offsetAndTimestamp.offset()
+                                    : endOffsets.get(tp);
+                            consumer.seek(tp, target);
+                            seekPositions.put(tp, target);
+                        }
+                    } else {
+                        for (TopicPartition tp : partitionsToAssign) {
+                            long target = beginningOffsets.get(tp);
+                            consumer.seek(tp, target);
+                            seekPositions.put(tp, target);
                         }
                     }
                     break;
@@ -172,22 +241,20 @@ public class MessageController {
                     throw new IllegalArgumentException("Unsupported seekType: " + seekType);
             }
 
-            // 4. Poll messages
-            // Calculate per-partition quota to ensure all partitions are represented fairly.
-            // When doing keyword search, we ignore the quota and scan freely.
-            int numPartitions = partitionsToAssign.size();
-            int perPartitionQuota = hasKeyword
-                    ? maxLimit
-                    : Math.max(1, (int) Math.ceil((double) maxLimit / numPartitions));
-
-            // Fix NEWEST seek: seek each partition back by its own quota, not the full limit
-            if ("NEWEST".equalsIgnoreCase(seekType) && !hasKeyword) {
-                for (TopicPartition tp : partitionsToAssign) {
-                    long begin = beginningOffsets.get(tp);
-                    long end = endOffsets.get(tp);
-                    long target = Math.max(begin, end - perPartitionQuota);
-                    consumer.seek(tp, target);
+            // 4. Pre-pause partitions already at/past end or upper offset bound
+            Set<TopicPartition> pausedPartitions = new HashSet<>();
+            for (TopicPartition tp : partitionsToAssign) {
+                long seekPos = seekPositions.getOrDefault(tp, beginningOffsets.get(tp));
+                long end = endOffsets.get(tp);
+                if (seekPos >= end || (endOffset != null && seekPos >= endOffset)) {
+                    pausedPartitions.add(tp);
                 }
+            }
+            if (!pausedPartitions.isEmpty()) {
+                consumer.pause(pausedPartitions);
+            }
+            if (pausedPartitions.size() >= numPartitions) {
+                return Collections.emptyList();
             }
 
             // Track per-partition collected counts
@@ -198,8 +265,11 @@ public class MessageController {
 
             long startMs = System.currentTimeMillis();
             boolean keepPolling = true;
-            
-            while (keepPolling && messages.size() < maxLimit && (System.currentTimeMillis() - startMs) < (hasKeyword ? maxScanTimeMs : 2500)) {
+
+            while (keepPolling
+                    && pausedPartitions.size() < numPartitions
+                    && messages.size() < maxLimit
+                    && (System.currentTimeMillis() - startMs) < pollTimeoutBudgetMs) {
                 ConsumerRecords<byte[], byte[]> records = consumer.poll(Duration.ofMillis(300));
                 if (records.isEmpty()) {
                     // Stop polling if we got results, or wait up to 2s if empty
@@ -210,17 +280,35 @@ public class MessageController {
                     }
                 } else {
                     for (ConsumerRecord<byte[], byte[]> record : records) {
+                        TopicPartition tp = new TopicPartition(record.topic(), record.partition());
+                        if (pausedPartitions.contains(tp)) {
+                            continue;
+                        }
+
                         scannedCount++;
                         if (scannedCount >= maxScanCount) {
                             keepPolling = false;
                             break;
                         }
 
-                        // Skip records from partitions that have already hit their quota
-                        // (only enforced when not doing a keyword scan)
+                        if (endOffset != null && record.offset() >= endOffset) {
+                            consumer.pause(Collections.singletonList(tp));
+                            pausedPartitions.add(tp);
+                            continue;
+                        }
+
+                        if (endTimestamp != null && record.timestamp() > endTimestamp) {
+                            consumer.pause(Collections.singletonList(tp));
+                            pausedPartitions.add(tp);
+                            continue;
+                        }
+
+                        // Skip & pause partitions that have already hit their quota (non-keyword mode)
                         if (!hasKeyword) {
                             int pCount = partitionMsgCount.getOrDefault(record.partition(), 0);
                             if (pCount >= perPartitionQuota) {
+                                consumer.pause(Collections.singletonList(tp));
+                                pausedPartitions.add(tp);
                                 continue;
                             }
                         }
@@ -269,7 +357,12 @@ public class MessageController {
                                 record.key() != null ? record.key().length : 0,
                                 record.value() != null ? record.value().length : 0
                             ));
-                            partitionMsgCount.merge(record.partition(), 1, Integer::sum);
+                            int newCount = partitionMsgCount.merge(record.partition(), 1, Integer::sum);
+
+                            if (!hasKeyword && newCount >= perPartitionQuota) {
+                                consumer.pause(Collections.singletonList(tp));
+                                pausedPartitions.add(tp);
+                            }
 
                             if (messages.size() >= maxLimit) {
                                 keepPolling = false;
@@ -278,13 +371,8 @@ public class MessageController {
                         }
                     }
 
-                    // Check if all partitions have hit their per-partition quota
-                    if (!hasKeyword) {
-                        boolean allFull = partitionMsgCount.values().stream()
-                                .allMatch(c -> c >= perPartitionQuota);
-                        if (allFull) {
-                            keepPolling = false;
-                        }
+                    if (pausedPartitions.size() >= numPartitions) {
+                        keepPolling = false;
                     }
                 }
             }
