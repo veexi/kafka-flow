@@ -32,6 +32,10 @@ import {
   SlidersIcon,
   ShieldIcon,
   MaximizeIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  FolderPlusIcon,
+  EditIcon,
 } from './components/Icons.jsx'
 import { CustomSelect } from './components/CustomSelect.jsx'
 import {
@@ -51,6 +55,8 @@ import {
   CreateTopicModal,
   ClusterConfigModal,
   PayloadFullscreenModal,
+  TopicGroupModal,
+  TopicAssignGroupDialog,
 } from './components/Dialogs.jsx'
 
 const THEMES = [
@@ -235,6 +241,16 @@ export default function App() {
   // Metadata Lists
   const [topics, setTopics] = useState([])
   const [consumerGroups, setConsumerGroups] = useState([])
+  const [topicGroups, setTopicGroups] = useState([])
+  const [expandedGroupsByCluster, setExpandedGroupsByCluster] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('kafkaflow-expanded-groups') || '{}')
+      return saved && typeof saved === 'object' ? saved : {}
+    } catch {
+      return {}
+    }
+  })
+  const [allTopicsExpanded, setAllTopicsExpanded] = useState(true)
 
   // Selection & Detail State
   const [selectedTopicName, setSelectedTopicName] = useState('')
@@ -321,6 +337,14 @@ export default function App() {
   })
   const [topicConfirmAction, setTopicConfirmAction] = useState(null) // 'purge' | 'delete'
   const [executingTopicAction, setExecutingTopicAction] = useState(false)
+  const [topicGroupModalState, setTopicGroupModalState] = useState({
+    open: false,
+    editingGroup: null,
+    initialTopics: [],
+  })
+  const [deleteTopicGroupTarget, setDeleteTopicGroupTarget] = useState(null)
+  const [deletingTopicGroup, setDeletingTopicGroup] = useState(false)
+  const [assignTopicName, setAssignTopicName] = useState('')
 
   const selectedCluster = useMemo(
     () => clusters.find((c) => c.id === selectedClusterId) || null,
@@ -405,6 +429,26 @@ export default function App() {
     }
   }, [])
 
+  const fetchTopicGroups = useCallback(async (clusterId) => {
+    if (!clusterId) {
+      setTopicGroups([])
+      return
+    }
+    try {
+      const res = await fetch(
+        `/api/clusters/${encodeURIComponent(clusterId)}/topic-groups`
+      )
+      if (!res.ok) {
+        setTopicGroups([])
+        return
+      }
+      const data = await res.json()
+      setTopicGroups(Array.isArray(data) ? data : [])
+    } catch {
+      setTopicGroups([])
+    }
+  }, [])
+
   const fetchTopicDetails = useCallback(async (clusterId, topicName) => {
     if (!clusterId || !topicName) return
     setLoadingDetail(true)
@@ -457,7 +501,10 @@ export default function App() {
       }
       await fetchClusters(true, false)
       if (selectedClusterId) {
-        await fetchMetadata(selectedClusterId)
+        await Promise.all([
+          fetchMetadata(selectedClusterId),
+          fetchTopicGroups(selectedClusterId),
+        ])
       }
       pushToast({
         type: 'success',
@@ -517,7 +564,8 @@ export default function App() {
     setHasQueriedMessages(false)
     setProduceResult(null)
     fetchMetadata(selectedClusterId)
-  }, [selectedClusterId, fetchMetadata])
+    fetchTopicGroups(selectedClusterId)
+  }, [selectedClusterId, fetchMetadata, fetchTopicGroups])
 
   // Load topic detail (and auto-fetch messages once when activeTab is 'messages')
   useEffect(() => {
@@ -856,6 +904,66 @@ export default function App() {
     })
   }, [topics, topicSearchQuery, showInternalTopics])
 
+  const topicMap = useMemo(() => {
+    const map = new Map()
+    topics.forEach((t) => map.set(t.name, t))
+    return map
+  }, [topics])
+
+  const expandedGroupIds = useMemo(() => {
+    const list = expandedGroupsByCluster[selectedClusterId]
+    return Array.isArray(list) ? list : []
+  }, [expandedGroupsByCluster, selectedClusterId])
+
+  const setClusterExpandedGroups = useCallback((clusterId, updater) => {
+    if (!clusterId) return
+    setExpandedGroupsByCluster((prev) => {
+      const current = Array.isArray(prev[clusterId]) ? prev[clusterId] : []
+      const nextList = typeof updater === 'function' ? updater(current) : updater
+      const next = { ...prev, [clusterId]: nextList }
+      try {
+        localStorage.setItem('kafkaflow-expanded-groups', JSON.stringify(next))
+      } catch {
+        // Ignore storage errors
+      }
+      return next
+    })
+  }, [])
+
+  const toggleTopicGroupExpanded = useCallback(
+    (groupId) => {
+      setClusterExpandedGroups(selectedClusterId, (current) =>
+        current.includes(groupId)
+          ? current.filter((id) => id !== groupId)
+          : [...current, groupId]
+      )
+    },
+    [selectedClusterId, setClusterExpandedGroups]
+  )
+
+  const filteredTopicGroups = useMemo(() => {
+    const q = topicSearchQuery.trim().toLowerCase()
+    return topicGroups
+      .map((group) => {
+        const groupTopics = Array.isArray(group.topics) ? group.topics : []
+        if (!q) {
+          return { group, visibleTopics: groupTopics }
+        }
+        const nameMatches = (group.name || '').toLowerCase().includes(q)
+        const matchingTopics = groupTopics.filter((t) =>
+          t.toLowerCase().includes(q)
+        )
+        if (!nameMatches && matchingTopics.length === 0) {
+          return null
+        }
+        return {
+          group,
+          visibleTopics: matchingTopics.length > 0 ? matchingTopics : groupTopics,
+        }
+      })
+      .filter(Boolean)
+  }, [topicGroups, topicSearchQuery])
+
   const filteredGroups = useMemo(() => {
     const q = groupSearchQuery.trim().toLowerCase()
     return consumerGroups.filter(
@@ -1006,6 +1114,42 @@ export default function App() {
     },
     [updateSplitLeftPct]
   )
+
+  // Topic Group Delete Handler
+  const handleConfirmDeleteTopicGroup = async () => {
+    if (!selectedClusterId || !deleteTopicGroupTarget) return
+    setDeletingTopicGroup(true)
+    try {
+      const res = await fetch(
+        `/api/clusters/${encodeURIComponent(selectedClusterId)}/topic-groups/${encodeURIComponent(deleteTopicGroupTarget.id)}`,
+        { method: 'DELETE' }
+      )
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, '删除分组失败'))
+      }
+      const data = await res.json()
+      const deletedName = deleteTopicGroupTarget.name
+      const deletedId = deleteTopicGroupTarget.id
+      setTopicGroups(Array.isArray(data.groups) ? data.groups : [])
+      setClusterExpandedGroups(selectedClusterId, (curr) =>
+        curr.filter((id) => id !== deletedId)
+      )
+      setDeleteTopicGroupTarget(null)
+      pushToast({
+        type: 'success',
+        title: '分组已删除',
+        message: `分组「${deletedName}」已被移除。`,
+      })
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: '删除失败',
+        message: err.message || '删除分组失败',
+      })
+    } finally {
+      setDeletingTopicGroup(false)
+    }
+  }
 
   // Topic Purge & Delete Handlers
   const handleConfirmTopicAction = async () => {
@@ -1344,7 +1488,10 @@ export default function App() {
                 aria-label="刷新全部集群连通状态"
                 onClick={() => {
                   fetchClusters(true, false)
-                  if (selectedClusterId) fetchMetadata(selectedClusterId)
+                  if (selectedClusterId) {
+                    fetchMetadata(selectedClusterId)
+                    fetchTopicGroups(selectedClusterId)
+                  }
                 }}
                 disabled={loadingClusters || loadingMetadata}
               >
@@ -1441,20 +1588,39 @@ export default function App() {
           </div>
 
           {activeSidebarView === 'topics' && (
-            <label className="internal-toggle" htmlFor="toggle-internal-topics">
-              <input
-                id="toggle-internal-topics"
-                type="checkbox"
-                checked={showInternalTopics}
-                onChange={(e) => setShowInternalTopics(e.target.checked)}
-              />
-              <span>显示内部 Topic</span>
-              {!showInternalTopics && internalTopicCount > 0 && !topicSearchQuery && (
-                <span className="internal-hidden-count tabular-nums">
-                  已隐藏 {internalTopicCount}
-                </span>
-              )}
-            </label>
+            <div className="sidebar-topic-toolbar">
+              <label className="internal-toggle" htmlFor="toggle-internal-topics">
+                <input
+                  id="toggle-internal-topics"
+                  type="checkbox"
+                  checked={showInternalTopics}
+                  onChange={(e) => setShowInternalTopics(e.target.checked)}
+                />
+                <span>显示内部 Topic</span>
+                {!showInternalTopics && internalTopicCount > 0 && !topicSearchQuery && (
+                  <span className="internal-hidden-count tabular-nums">
+                    已隐藏 {internalTopicCount}
+                  </span>
+                )}
+              </label>
+
+              <button
+                type="button"
+                className="btn-create-group"
+                disabled={!selectedClusterId}
+                onClick={() =>
+                  setTopicGroupModalState({
+                    open: true,
+                    editingGroup: null,
+                    initialTopics: [],
+                  })
+                }
+                title="新建 Topic 分组"
+              >
+                <FolderPlusIcon size={13} />
+                <span>新建分组</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -1463,7 +1629,236 @@ export default function App() {
           {loadingMetadata && topics.length === 0 && consumerGroups.length === 0 ? (
             <SkeletonRows count={7} variant="compact" />
           ) : activeSidebarView === 'topics' ? (
-            filteredTopics.length === 0 ? (
+            topicGroups.length > 0 ? (
+              <div className={`sidebar-grouped-topics ${loadingMetadata ? 'is-revalidating' : ''}`}>
+                <div className="sidebar-section-block">
+                  <div className="sidebar-section-label">
+                    <span>我的分组</span>
+                    <span className="sidebar-section-count tabular-nums">
+                      {filteredTopicGroups.length}
+                    </span>
+                  </div>
+
+                  {filteredTopicGroups.length === 0 ? (
+                    <div className="sidebar-empty-inline">
+                      未找到匹配的分组或组内 Topic。
+                    </div>
+                  ) : (
+                    <div className="topic-groups-list">
+                      {filteredTopicGroups.map(({ group, visibleTopics }) => {
+                        const hasSearch = Boolean(topicSearchQuery.trim())
+                        const isExpanded = hasSearch
+                          ? true
+                          : expandedGroupIds.includes(group.id)
+                        const totalInGroup = Array.isArray(group.topics)
+                          ? group.topics.length
+                          : 0
+                        return (
+                          <div key={group.id} className="topic-group-card">
+                            <div className="topic-group-header">
+                              <button
+                                type="button"
+                                className="topic-group-toggle"
+                                aria-expanded={isExpanded}
+                                onClick={() => toggleTopicGroupExpanded(group.id)}
+                                title={group.name}
+                              >
+                                <span className="topic-group-chevron" aria-hidden="true">
+                                  {isExpanded ? (
+                                    <ChevronDownIcon size={13} />
+                                  ) : (
+                                    <ChevronRightIcon size={13} />
+                                  )}
+                                </span>
+                                <span className="topic-group-folder-icon" aria-hidden="true">
+                                  {isExpanded ? (
+                                    <FolderOpenIcon size={14} />
+                                  ) : (
+                                    <FolderIcon size={14} />
+                                  )}
+                                </span>
+                                <span className="topic-group-name">
+                                  <HighlightedText
+                                    text={group.name}
+                                    keyword={topicSearchQuery}
+                                  />
+                                </span>
+                                <span className="count-badge tabular-nums">
+                                  {totalInGroup}
+                                </span>
+                              </button>
+
+                              <div className="topic-group-actions">
+                                <button
+                                  type="button"
+                                  className="btn-icon topic-group-action-btn"
+                                  aria-label={`编辑分组 ${group.name}`}
+                                  title="编辑分组"
+                                  onClick={() =>
+                                    setTopicGroupModalState({
+                                      open: true,
+                                      editingGroup: group,
+                                      initialTopics: [],
+                                    })
+                                  }
+                                >
+                                  <EditIcon size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-icon topic-group-action-btn is-danger"
+                                  aria-label={`删除分组 ${group.name}`}
+                                  title="删除分组"
+                                  onClick={() => setDeleteTopicGroupTarget(group)}
+                                >
+                                  <TrashIcon size={13} />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div
+                              className="accordion-collapse"
+                              data-open={isExpanded ? 'true' : 'false'}
+                            >
+                              <div className="accordion-inner">
+                                {visibleTopics.length === 0 ? (
+                                  <div className="topic-group-empty">
+                                    分组内暂无 Topic
+                                  </div>
+                                ) : (
+                                  <ul className="resource-ul topic-group-items">
+                                    {visibleTopics.map((tName) => {
+                                      const tInfo = topicMap.get(tName)
+                                      const isActive = selectedTopicName === tName
+                                      return (
+                                        <li key={`${group.id}-${tName}`}>
+                                          <button
+                                            type="button"
+                                            className={`resource-item is-grouped ${isActive ? 'is-selected' : ''}`}
+                                            onClick={() => selectTopic(tName)}
+                                            title={tName}
+                                          >
+                                            <div className="resource-item-main">
+                                              <span className="resource-name mono">
+                                                <HighlightedText
+                                                  text={tName}
+                                                  keyword={topicSearchQuery}
+                                                />
+                                              </span>
+                                              {tInfo?.isInternal && (
+                                                <span className="sys-badge">系统</span>
+                                              )}
+                                            </div>
+                                            <div className="resource-meta tabular-nums">
+                                              {tInfo ? (
+                                                <>
+                                                  <span>P{tInfo.partitionCount}</span>
+                                                  <span>R{tInfo.replicationFactor}</span>
+                                                </>
+                                              ) : (
+                                                <span className="sys-badge">缺失</span>
+                                              )}
+                                            </div>
+                                          </button>
+                                        </li>
+                                      )
+                                    })}
+                                  </ul>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="sidebar-section-block">
+                  <button
+                    type="button"
+                    className="sidebar-section-toggle"
+                    aria-expanded={Boolean(topicSearchQuery.trim()) || allTopicsExpanded}
+                    onClick={() => setAllTopicsExpanded((v) => !v)}
+                  >
+                    <span className="topic-group-chevron" aria-hidden="true">
+                      {Boolean(topicSearchQuery.trim()) || allTopicsExpanded ? (
+                        <ChevronDownIcon size={13} />
+                      ) : (
+                        <ChevronRightIcon size={13} />
+                      )}
+                    </span>
+                    <span>全部 Topic</span>
+                    <span className="count-badge tabular-nums">
+                      {filteredTopics.length}
+                    </span>
+                  </button>
+
+                  <div
+                    className="accordion-collapse"
+                    data-open={
+                      Boolean(topicSearchQuery.trim()) || allTopicsExpanded
+                        ? 'true'
+                        : 'false'
+                    }
+                  >
+                    <div className="accordion-inner">
+                      {filteredTopics.length === 0 ? (
+                        <div className="sidebar-empty">
+                          {topics.length === 0
+                            ? '当前集群暂无 Topic。'
+                            : '未找到匹配的 Topic。'}
+                        </div>
+                      ) : (
+                        <ul className="resource-ul">
+                          {filteredTopics.map((topic) => {
+                            const isActive = selectedTopicName === topic.name
+                            return (
+                              <li
+                                key={topic.name}
+                                className={`resource-item-row ${isActive ? 'is-selected' : ''}`}
+                              >
+                                <button
+                                  type="button"
+                                  className={`resource-item ${isActive ? 'is-selected' : ''}`}
+                                  onClick={() => selectTopic(topic.name)}
+                                  title={topic.name}
+                                >
+                                  <div className="resource-item-main">
+                                    <span className="resource-name mono">
+                                      <HighlightedText
+                                        text={topic.name}
+                                        keyword={topicSearchQuery}
+                                      />
+                                    </span>
+                                    {topic.isInternal && (
+                                      <span className="sys-badge">系统</span>
+                                    )}
+                                  </div>
+                                  <div className="resource-meta tabular-nums">
+                                    <span>P{topic.partitionCount}</span>
+                                    <span>R{topic.replicationFactor}</span>
+                                  </div>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="resource-item-assign-btn"
+                                  aria-label={`管理 ${topic.name} 所属分组`}
+                                  title="管理所属分组"
+                                  onClick={() => setAssignTopicName(topic.name)}
+                                >
+                                  <FolderPlusIcon size={13} />
+                                </button>
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : filteredTopics.length === 0 ? (
               <div className="sidebar-empty">
                 {topics.length === 0
                   ? '当前集群暂无 Topic。'
@@ -3813,6 +4208,65 @@ export default function App() {
         initialWrap={payloadWrap}
         initialKeyword={activeHighlightKeyword}
         onExportJson={handleExportSelectedJson}
+      />
+
+      <TopicGroupModal
+        open={topicGroupModalState.open}
+        onClose={() =>
+          setTopicGroupModalState({
+            open: false,
+            editingGroup: null,
+            initialTopics: [],
+          })
+        }
+        clusterId={selectedClusterId}
+        topics={topics}
+        editingGroup={topicGroupModalState.editingGroup}
+        initialSelectedTopics={topicGroupModalState.initialTopics}
+        onSaved={(savedGroup, allGroups) => {
+          if (Array.isArray(allGroups)) {
+            setTopicGroups(allGroups)
+          }
+          if (savedGroup?.id && selectedClusterId) {
+            setClusterExpandedGroups(selectedClusterId, (curr) =>
+              curr.includes(savedGroup.id) ? curr : [...curr, savedGroup.id]
+            )
+          }
+        }}
+        onToast={pushToast}
+      />
+
+      <TopicAssignGroupDialog
+        open={Boolean(assignTopicName)}
+        onClose={() => setAssignTopicName('')}
+        clusterId={selectedClusterId}
+        topicName={assignTopicName}
+        groups={topicGroups}
+        onSavedGroups={(allGroups) => {
+          if (Array.isArray(allGroups)) {
+            setTopicGroups(allGroups)
+          }
+        }}
+        onCreateNewForTopic={(tName) => {
+          setTopicGroupModalState({
+            open: true,
+            editingGroup: null,
+            initialTopics: tName ? [tName] : [],
+          })
+        }}
+        onToast={pushToast}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTopicGroupTarget)}
+        onClose={() => setDeleteTopicGroupTarget(null)}
+        onConfirm={handleConfirmDeleteTopicGroup}
+        title="确认删除分组"
+        description="删除自定义分组仅移除分组归类，不会影响 Kafka 中的实际 Topic 数据。"
+        targetName={deleteTopicGroupTarget?.name}
+        confirmText="确认删除"
+        danger={true}
+        loading={deletingTopicGroup}
       />
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />

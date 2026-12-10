@@ -439,3 +439,39 @@ export function MaximizeIcon({ size = 16, className = '' }) {
     </Svg>
   )
 }
+
+export function FolderIcon({ size = 16, className = '' }) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M3 6a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.6.8l1.2 1.6a1 1 0 0 0 .8.4H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" />
+    </Svg>
+  )
+}
+
+export function FolderOpenIcon({ size = 16, className = '' }) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M3 18V6a2 2 0 0 1 2-2h4l1.6 2H18a2 2 0 0 1 2 2v2" />
+      <path d="M3.2 18.4 5.6 11a1.5 1.5 0 0 1 1.4-1h13a1.2 1.2 0 0 1 1.1 1.6l-2.1 6.4a1.5 1.5 0 0 1-1.4 1H4.4a1.2 1.2 0 0 1-1.2-1.6z" />
+    </Svg>
+  )
+}
+
+export function FolderPlusIcon({ size = 16, className = '' }) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M3 6a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.6.8l1.2 1.6a1 1 0 0 0 .8.4H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" />
+      <path d="M12 10.5v5" />
+      <path d="M9.5 13h5" />
+    </Svg>
+  )
+}
+
+export function EditIcon({ size = 16, className = '' }) {
+  return (
+    <Svg size={size} className={className}>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+    </Svg>
+  )
+}

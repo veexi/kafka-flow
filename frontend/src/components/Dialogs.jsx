@@ -20,6 +20,8 @@ import {
   DownloadIcon,
   ChevronRightIcon,
   ChevronDownIcon,
+  FolderIcon,
+  FolderPlusIcon,
 } from './Icons.jsx'
 import { CustomSelect } from './CustomSelect.jsx'
 import {
@@ -1759,6 +1761,482 @@ export function PayloadFullscreenModal({
           </div>
         </div>
       )}
+    </ModalDialog>
+  )
+}
+
+export function TopicGroupModal({
+  open,
+  onClose,
+  clusterId,
+  topics = [],
+  editingGroup = null,
+  initialSelectedTopics = [],
+  onSaved,
+  onToast,
+}) {
+  const [name, setName] = useState('')
+  const [filterText, setFilterText] = useState('')
+  const [selectedList, setSelectedList] = useState([])
+  const [onlySelected, setOnlySelected] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const nameInputRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return
+    if (editingGroup) {
+      setName(editingGroup.name || '')
+      setSelectedList(Array.isArray(editingGroup.topics) ? [...editingGroup.topics] : [])
+    } else {
+      setName('')
+      setSelectedList(Array.isArray(initialSelectedTopics) ? [...initialSelectedTopics] : [])
+    }
+    setFilterText('')
+    setOnlySelected(false)
+    setError('')
+    const timer = setTimeout(() => nameInputRef.current?.focus(), 40)
+    return () => clearTimeout(timer)
+  }, [open, editingGroup, initialSelectedTopics])
+
+  const selectedSet = useMemo(() => new Set(selectedList), [selectedList])
+
+  const topicLookup = useMemo(() => {
+    const map = new Map()
+    topics.forEach((t) => map.set(t.name, t))
+    return map
+  }, [topics])
+
+  const combinedItems = useMemo(() => {
+    const missingItems = selectedList
+      .filter((tName) => !topicLookup.has(tName))
+      .map((tName) => ({
+        name: tName,
+        partitionCount: 0,
+        replicationFactor: 0,
+        isInternal: false,
+        isMissing: true,
+      }))
+    return [...missingItems, ...topics]
+  }, [topics, selectedList, topicLookup])
+
+  const filteredItems = useMemo(() => {
+    const q = filterText.trim().toLowerCase()
+    return combinedItems.filter((item) => {
+      if (onlySelected && !selectedSet.has(item.name)) return false
+      if (q && !item.name.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [combinedItems, filterText, onlySelected, selectedSet])
+
+  const toggleTopic = (topicName) => {
+    setSelectedList((prev) =>
+      prev.includes(topicName)
+        ? prev.filter((item) => item !== topicName)
+        : [...prev, topicName]
+    )
+  }
+
+  const handleSelectAllFiltered = () => {
+    setSelectedList((prev) => {
+      const next = new Set(prev)
+      filteredItems.forEach((item) => next.add(item.name))
+      return Array.from(next)
+    })
+  }
+
+  const handleDeselectFiltered = () => {
+    const visibleNames = new Set(filteredItems.map((item) => item.name))
+    setSelectedList((prev) => prev.filter((item) => !visibleNames.has(item)))
+  }
+
+  const handleClearAll = () => {
+    setSelectedList([])
+  }
+
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    const cleanName = name.trim()
+    if (!cleanName) {
+      setError('分组名称不能为空。')
+      return
+    }
+    setSubmitting(true)
+    setError('')
+    try {
+      const res = await fetch(
+        `/api/clusters/${encodeURIComponent(clusterId)}/topic-groups`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: editingGroup?.id || null,
+            name: cleanName,
+            topics: selectedList,
+          }),
+        }
+      )
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, '保存分组失败'))
+      }
+      const data = await res.json()
+      onToast?.({
+        type: 'success',
+        title: editingGroup ? '分组已更新' : '分组已创建',
+        message: `分组「${cleanName}」已保存（共 ${selectedList.length} 个 Topic）。`,
+      })
+      onSaved?.(data.group, data.groups)
+      onClose()
+    } catch (err) {
+      setError(err.message || '保存分组失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      title={editingGroup ? '编辑分组' : '新建 Topic 分组'}
+      subtitle="将业务相关的 Topic 归类管理，支持按关键词快速筛选与批量勾选。"
+      maxWidth={560}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onClose}
+            disabled={submitting}
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            form="topic-group-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting && <span className="btn-spinner" aria-hidden="true" />}
+            <span>{submitting ? '保存中…' : '保存分组'}</span>
+          </button>
+        </>
+      }
+    >
+      <form id="topic-group-form" className="form-stack" onSubmit={handleSubmit}>
+        {error && (
+          <div className="inline-banner is-error" role="alert">
+            <AlertIcon size={15} />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="field-group">
+          <label htmlFor="topic-group-name-input" className="field-label">
+            分组名称
+          </label>
+          <input
+            ref={nameInputRef}
+            id="topic-group-name-input"
+            type="text"
+            className="field-input"
+            placeholder="例如：订单业务表、核心同步链路"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            maxLength={80}
+            required
+          />
+        </div>
+
+        <div className="field-group">
+          <div className="tg-modal-section-head">
+            <label htmlFor="topic-group-filter-input" className="field-label">
+              选择 Topic
+            </label>
+            <span className="tg-selected-summary tabular-nums">
+              已选择 <strong>{selectedList.length}</strong> 个 Topic
+            </span>
+          </div>
+
+          <div className="tg-filter-toolbar">
+            <div className="search-input-wrap">
+              <SearchIcon size={14} className="search-icon" />
+              <input
+                id="topic-group-filter-input"
+                type="search"
+                className="search-input"
+                placeholder="按表名 / Topic 关键词筛选..."
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+              />
+            </div>
+            <div className="tg-batch-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleSelectAllFiltered}
+                disabled={filteredItems.length === 0}
+              >
+                全选当前筛选
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleDeselectFiltered}
+                disabled={filteredItems.length === 0}
+              >
+                取消当前筛选
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleClearAll}
+                disabled={selectedList.length === 0}
+              >
+                清空已选
+              </button>
+              <label className="tg-only-selected-toggle" htmlFor="tg-only-selected">
+                <input
+                  id="tg-only-selected"
+                  type="checkbox"
+                  checked={onlySelected}
+                  onChange={(e) => setOnlySelected(e.target.checked)}
+                />
+                <span>仅看已选</span>
+              </label>
+            </div>
+          </div>
+
+          {selectedList.length > 0 && (
+            <div className="tg-selected-chips" aria-label="已选 Topic 预览">
+              {selectedList.map((topicName) => (
+                <span key={topicName} className="tg-selected-chip mono">
+                  <span className="tg-chip-text">{topicName}</span>
+                  <button
+                    type="button"
+                    className="tg-chip-remove"
+                    aria-label={`移除 ${topicName}`}
+                    onClick={() => toggleTopic(topicName)}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="tg-checklist" role="group" aria-label="Topic 勾选列表">
+            {filteredItems.length === 0 ? (
+              <div className="tg-checklist-empty">
+                {topics.length === 0 && selectedList.length === 0
+                  ? '当前集群暂无可选 Topic。'
+                  : '没有匹配的 Topic。'}
+              </div>
+            ) : (
+              filteredItems.map((item) => {
+                const checked = selectedSet.has(item.name)
+                return (
+                  <label
+                    key={item.name}
+                    className={`tg-checklist-row ${checked ? 'is-checked' : ''}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleTopic(item.name)}
+                    />
+                    <span className="tg-checklist-name mono">
+                      <HighlightedText text={item.name} keyword={filterText} />
+                    </span>
+                    <span className="tg-checklist-badges tabular-nums">
+                      {item.isMissing ? (
+                        <span className="sys-badge">已移除</span>
+                      ) : (
+                        <>
+                          {item.isInternal && <span className="sys-badge">系统</span>}
+                          <span className="tg-checklist-meta">
+                            P{item.partitionCount} R{item.replicationFactor}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  </label>
+                )
+              })
+            )}
+          </div>
+        </div>
+      </form>
+    </ModalDialog>
+  )
+}
+
+export function TopicAssignGroupDialog({
+  open,
+  onClose,
+  clusterId,
+  topicName,
+  groups = [],
+  onSavedGroups,
+  onCreateNewForTopic,
+  onToast,
+}) {
+  const [checkedGroupIds, setCheckedGroupIds] = useState(new Set())
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!open || !topicName) return
+    const next = new Set()
+    groups.forEach((g) => {
+      if (Array.isArray(g.topics) && g.topics.includes(topicName)) {
+        next.add(g.id)
+      }
+    })
+    setCheckedGroupIds(next)
+    setError('')
+  }, [open, topicName, groups])
+
+  const toggleGroup = (groupId) => {
+    setCheckedGroupIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(groupId)) {
+        next.delete(groupId)
+      } else {
+        next.add(groupId)
+      }
+      return next
+    })
+  }
+
+  const handleSave = async () => {
+    if (!clusterId || !topicName) return
+    const changed = groups.filter((g) => {
+      const wasIn = Array.isArray(g.topics) && g.topics.includes(topicName)
+      const nowIn = checkedGroupIds.has(g.id)
+      return wasIn !== nowIn
+    })
+
+    if (changed.length === 0) {
+      onClose()
+      return
+    }
+
+    setSubmitting(true)
+    setError('')
+    try {
+      let latestGroups = groups
+      for (const group of changed) {
+        const currentTopics = Array.isArray(group.topics) ? group.topics : []
+        const nextTopics = checkedGroupIds.has(group.id)
+          ? [...currentTopics, topicName]
+          : currentTopics.filter((t) => t !== topicName)
+        const res = await fetch(
+          `/api/clusters/${encodeURIComponent(clusterId)}/topic-groups`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: group.id,
+              name: group.name,
+              topics: nextTopics,
+            }),
+          }
+        )
+        if (!res.ok) {
+          throw new Error(await extractApiError(res, '更新分组失败'))
+        }
+        const data = await res.json()
+        if (Array.isArray(data.groups)) {
+          latestGroups = data.groups
+        }
+      }
+      onSavedGroups?.(latestGroups)
+      onToast?.({
+        type: 'success',
+        title: '分组已更新',
+        message: `已更新 Topic「${topicName}」的所属分组。`,
+      })
+      onClose()
+    } catch (err) {
+      setError(err.message || '更新分组失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      title="管理所属分组"
+      subtitle={topicName ? `Topic：${topicName}` : ''}
+      maxWidth={440}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onClose}
+            disabled={submitting}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={handleSave}
+            disabled={submitting}
+          >
+            {submitting && <span className="btn-spinner" aria-hidden="true" />}
+            <span>{submitting ? '保存中…' : '保存'}</span>
+          </button>
+        </>
+      }
+    >
+      <div className="form-stack">
+        {error && (
+          <div className="inline-banner is-error" role="alert">
+            <AlertIcon size={15} />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="tg-assign-list" role="group" aria-label="所属分组列表">
+          {groups.map((g) => {
+            const checked = checkedGroupIds.has(g.id)
+            return (
+              <label
+                key={g.id}
+                className={`tg-checklist-row ${checked ? 'is-checked' : ''}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => toggleGroup(g.id)}
+                />
+                <FolderIcon size={14} className="tg-assign-folder-icon" />
+                <span className="tg-checklist-name">{g.name}</span>
+                <span className="tg-checklist-meta tabular-nums">
+                  {Array.isArray(g.topics) ? g.topics.length : 0}
+                </span>
+              </label>
+            )
+          })}
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm tg-create-and-add-btn"
+          onClick={() => {
+            onClose()
+            onCreateNewForTopic?.(topicName)
+          }}
+        >
+          <FolderPlusIcon size={14} />
+          <span>新建分组并加入</span>
+        </button>
+      </div>
     </ModalDialog>
   )
 }

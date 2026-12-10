@@ -43,14 +43,71 @@ public class AppConfig {
         Boolean skipHostnameVerification
     ) {}
 
+    public static class TopicGroup {
+        private String id;
+        private String name;
+        private List<String> topics = new ArrayList<>();
+
+        public TopicGroup() {}
+
+        public TopicGroup(String id, String name, List<String> topics) {
+            this.id = id;
+            this.name = name;
+            this.topics = topics != null ? new ArrayList<>(topics) : new ArrayList<>();
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(String id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        public List<String> getTopics() {
+            if (topics == null) {
+                topics = new ArrayList<>();
+            }
+            return topics;
+        }
+
+        public void setTopics(List<String> topics) {
+            this.topics = topics != null ? new ArrayList<>(topics) : new ArrayList<>();
+        }
+    }
+
     public record ClusterSettings(
         String id,
         String name,
         List<String> brokers,
         String schemaRegistry,
         SaslSettings sasl,
-        SslSettings ssl
-    ) {}
+        SslSettings ssl,
+        List<TopicGroup> topicGroups
+    ) {
+        public ClusterSettings {
+            topicGroups = topicGroups != null ? new ArrayList<>(topicGroups) : new ArrayList<>();
+        }
+
+        public ClusterSettings(
+            String id,
+            String name,
+            List<String> brokers,
+            String schemaRegistry,
+            SaslSettings sasl,
+            SslSettings ssl
+        ) {
+            this(id, name, brokers, schemaRegistry, sasl, ssl, new ArrayList<>());
+        }
+    }
 
     public record KafkaFlowSettings(
         Integer port,
@@ -105,5 +162,72 @@ public class AppConfig {
 
     public synchronized Integer getPort() {
         return settings != null && settings.port() != null ? settings.port() : 8080;
+    }
+
+    public synchronized Optional<TopicGroup> saveTopicGroup(String clusterId, String groupId, String name, List<String> topics) {
+        List<ClusterSettings> clusters = new ArrayList<>(getClusters());
+        for (int i = 0; i < clusters.size(); i++) {
+            ClusterSettings cluster = clusters.get(i);
+            if (!cluster.id().equalsIgnoreCase(clusterId)) continue;
+
+            List<TopicGroup> groups = new ArrayList<>(cluster.topicGroups());
+            String cleanGroupId = groupId != null ? groupId.trim() : "";
+            TopicGroup target = null;
+            if (!cleanGroupId.isEmpty()) {
+                for (TopicGroup g : groups) {
+                    if (g.getId() != null && g.getId().equalsIgnoreCase(cleanGroupId)) {
+                        target = g;
+                        break;
+                    }
+                }
+            }
+            if (target != null) {
+                target.setName(name);
+                target.setTopics(topics);
+            } else {
+                target = new TopicGroup(UUID.randomUUID().toString(), name, topics);
+                groups.add(target);
+            }
+
+            clusters.set(i, new ClusterSettings(
+                cluster.id(),
+                cluster.name(),
+                cluster.brokers(),
+                cluster.schemaRegistry(),
+                cluster.sasl(),
+                cluster.ssl(),
+                groups
+            ));
+            saveConfig(new KafkaFlowSettings(getPort(), clusters));
+            return Optional.of(target);
+        }
+        return Optional.empty();
+    }
+
+    public synchronized Optional<List<TopicGroup>> deleteTopicGroup(String clusterId, String groupId) {
+        List<ClusterSettings> clusters = new ArrayList<>(getClusters());
+        for (int i = 0; i < clusters.size(); i++) {
+            ClusterSettings cluster = clusters.get(i);
+            if (!cluster.id().equalsIgnoreCase(clusterId)) continue;
+
+            List<TopicGroup> groups = new ArrayList<>(cluster.topicGroups());
+            boolean removed = groups.removeIf(g -> g.getId() != null && g.getId().equalsIgnoreCase(groupId));
+            if (!removed) {
+                return Optional.empty();
+            }
+
+            clusters.set(i, new ClusterSettings(
+                cluster.id(),
+                cluster.name(),
+                cluster.brokers(),
+                cluster.schemaRegistry(),
+                cluster.sasl(),
+                cluster.ssl(),
+                groups
+            ));
+            saveConfig(new KafkaFlowSettings(getPort(), clusters));
+            return Optional.of(groups);
+        }
+        return Optional.empty();
     }
 }

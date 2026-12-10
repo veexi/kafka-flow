@@ -147,13 +147,20 @@ public class ClusterController {
                 );
             }
 
+            List<AppConfig.TopicGroup> preservedTopicGroups = appConfig.getCluster(cleanId)
+                .map(existing -> (newCluster.topicGroups() != null && !newCluster.topicGroups().isEmpty())
+                    ? newCluster.topicGroups()
+                    : existing.topicGroups())
+                .orElseGet(() -> newCluster.topicGroups() != null ? newCluster.topicGroups() : new ArrayList<>());
+
             AppConfig.ClusterSettings clusterToSave = new AppConfig.ClusterSettings(
                 cleanId,
                 newCluster.name().trim(),
                 newCluster.brokers(),
                 newCluster.schemaRegistry() != null && !newCluster.schemaRegistry().trim().isEmpty() ? newCluster.schemaRegistry().trim() : null,
                 sasl,
-                ssl
+                ssl,
+                preservedTopicGroups
             );
 
             // Remove existing with same ID if present, then add
@@ -179,6 +186,83 @@ public class ClusterController {
             response.put("message", "Failed to save cluster: " + e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(response);
         }
+    }
+
+    @GetMapping("/{clusterId}/topic-groups")
+    public ResponseEntity<List<AppConfig.TopicGroup>> listTopicGroups(@PathVariable("clusterId") String clusterId) {
+        return appConfig.getCluster(clusterId)
+                .map(cluster -> ResponseEntity.ok(cluster.topicGroups()))
+                .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND).build());
+    }
+
+    @PostMapping("/{clusterId}/topic-groups")
+    public ResponseEntity<Map<String, Object>> saveTopicGroup(
+            @PathVariable("clusterId") String clusterId,
+            @RequestBody AppConfig.TopicGroup request) {
+        String cleanName = request != null && request.getName() != null ? request.getName().trim() : "";
+        if (cleanName.isEmpty()) {
+            throw new IllegalArgumentException("分组名称不能为空");
+        }
+
+        if (appConfig.getCluster(clusterId).isEmpty()) {
+            Map<String, Object> notFound = new HashMap<>();
+            notFound.put("success", false);
+            notFound.put("message", "集群不存在: " + clusterId);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(notFound);
+        }
+
+        Set<String> dedupedTopics = new LinkedHashSet<>();
+        if (request.getTopics() != null) {
+            for (String topic : request.getTopics()) {
+                if (topic != null) {
+                    String trimmed = topic.trim();
+                    if (!trimmed.isEmpty()) {
+                        dedupedTopics.add(trimmed);
+                    }
+                }
+            }
+        }
+
+        AppConfig.TopicGroup savedGroup = appConfig
+                .saveTopicGroup(clusterId, request.getId(), cleanName, new ArrayList<>(dedupedTopics))
+                .orElseThrow(() -> new IllegalArgumentException("集群不存在: " + clusterId));
+
+        List<AppConfig.TopicGroup> allGroups = appConfig.getCluster(clusterId)
+                .map(AppConfig.ClusterSettings::topicGroups)
+                .orElseGet(ArrayList::new);
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("success", true);
+        response.put("message", "分组「" + savedGroup.getName() + "」已保存。");
+        response.put("group", savedGroup);
+        response.put("groups", allGroups);
+        return ResponseEntity.ok(response);
+    }
+
+    @DeleteMapping("/{clusterId}/topic-groups/{groupId}")
+    public ResponseEntity<Map<String, Object>> deleteTopicGroup(
+            @PathVariable("clusterId") String clusterId,
+            @PathVariable("groupId") String groupId) {
+        if (appConfig.getCluster(clusterId).isEmpty()) {
+            Map<String, Object> notFound = new HashMap<>();
+            notFound.put("success", false);
+            notFound.put("message", "集群不存在: " + clusterId);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(notFound);
+        }
+
+        Optional<List<AppConfig.TopicGroup>> remaining = appConfig.deleteTopicGroup(clusterId, groupId);
+        if (remaining.isEmpty()) {
+            Map<String, Object> notFound = new HashMap<>();
+            notFound.put("success", false);
+            notFound.put("message", "Topic 分组不存在: " + groupId);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(notFound);
+        }
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("success", true);
+        response.put("message", "Topic 分组已删除。");
+        response.put("groups", remaining.get());
+        return ResponseEntity.ok(response);
     }
 
     @DeleteMapping("/{id}")
